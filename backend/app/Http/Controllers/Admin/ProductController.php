@@ -30,6 +30,9 @@ class ProductController extends Controller
         if ($category = $request->query('category')) {
             $query->whereHas('category', fn ($c) => $c->where('name', $category));
         }
+        if ($brand = $request->query('brand')) {
+            $query->whereHas('brand', fn ($b) => $b->where('name', $brand));
+        }
         if ($approval = $request->query('approval')) {
             $query->where('approval_status', $approval);
         }
@@ -119,7 +122,7 @@ class ProductController extends Controller
         $data = $request->validate([
             'ids' => ['required', 'array', 'min:1'],
             'ids.*' => ['string'],
-            'action' => ['required', Rule::in(['activate', 'deactivate', 'archive', 'delete', 'price'])],
+            'action' => ['required', Rule::in(['activate', 'deactivate', 'archive', 'delete', 'price', 'approve'])],
             'price_percent' => ['nullable', 'required_if:action,price', 'numeric'],
         ]);
 
@@ -137,6 +140,9 @@ class ProductController extends Controller
                 break;
             case 'delete':
                 $products->each->delete();
+                break;
+            case 'approve':
+                $products->each->update(['approval_status' => 'Approved']);
                 break;
             case 'price':
                 $percent = (float) $data['price_percent'];

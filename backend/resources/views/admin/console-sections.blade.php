@@ -377,6 +377,7 @@ SECTION_RENDERERS.products = async function(main) {
       const params = new URLSearchParams({ page, per_page: perPage });
       if (search) params.set('q', search);
       if (filters.category && filters.category !== 'All') params.set('category', filters.category);
+      if (filters.brand && filters.brand !== 'All') params.set('brand', filters.brand);
       if (filters.stockStatus && filters.stockStatus !== 'All') params.set('stock', filters.stockStatus);
       if (filters.status && filters.status !== 'All') params.set('status', filters.status);
       if (filters.approval && filters.approval !== 'All') params.set('approval', filters.approval);
@@ -391,6 +392,7 @@ SECTION_RENDERERS.products = async function(main) {
     },
     selectable: true,
     bulkActions: [
+      { key:'approve', label:'Approve' },
       { key:'activate', label:'Activate' },
       { key:'deactivate', label:'Deactivate' },
       { key:'archive', label:'Archive' },
@@ -403,6 +405,7 @@ SECTION_RENDERERS.products = async function(main) {
     },
     filters: [
       { key:'category', label:'Category', options: DATA.categories.map(c=>c.name) },
+      { key:'brand', label:'Brand', options: DATA.brands.map(b=>b.name) },
       { key:'stockStatus', label:'Stock', options:['In Stock','Low Stock','Out of Stock'] },
       { key:'status', label:'Listing', options:['Active','Inactive','Archived'] },
       { key:'approval', label:'Approval', options:['Approved','Pending','Rejected'] },
