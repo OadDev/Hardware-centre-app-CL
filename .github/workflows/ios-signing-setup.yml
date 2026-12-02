@@ -1,0 +1,91 @@
+name: iOS signing setup (run once)
+
+# One-time setup for "iOS build (GitHub Mac, no Expo)". Runs entirely on a
+# GitHub Linux runner using your App Store Connect API key:
+#   1. Creates an Apple Distribution certificate and packs it, with its private
+#      key, into a password-protected .p12. It is offered as a run artifact
+#      (kept for 1 day) as a single line of text to paste into the
+#      IOS_DIST_CERT_P12 secret.
+#   2. Registers the app's App IDs (app + OneSignal notification extension)
+#      and turns on Push Notifications and App Groups for them.
+#
+# Secrets needed before running:
+#   ASC_API_KEY_ID, ASC_API_KEY_ISSUER_ID, ASC_API_KEY_P8 (App Store Connect
+#   API key with the Admin role), and IOS_DIST_CERT_PASSWORD (any password you
+#   choose; it protects the .p12).
+
+on:
+  workflow_dispatch: {}
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    env:
+      ASC_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_API_KEY_ISSUER_ID }}
+      ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
+      P12_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check secrets
+        run: |
+          missing=""
+          for s in ASC_KEY_ID:ASC_API_KEY_ID ASC_ISSUER_ID:ASC_API_KEY_ISSUER_ID ASC_API_KEY_P8:ASC_API_KEY_P8 P12_PASSWORD:IOS_DIST_CERT_PASSWORD; do
+            var="${s%%:*}"
+            [ -n "${!var}" ] || missing="$missing ${s#*:}"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Add these repository secrets first (Settings > Secrets and variables > Actions):$missing"
+            exit 1
+          fi
+
+      - name: Write the App Store Connect API key
+        run: |
+          scripts/ios/decode-secret.sh ASC_API_KEY_P8 "$RUNNER_TEMP/AuthKey.p8"
+          echo "ASC_KEY_PATH=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
+
+      - name: Create the Apple Distribution certificate
+        working-directory: ${{ runner.temp }}
+        run: |
+          openssl genrsa -out dist.key 2048
+          openssl req -new -key dist.key -out dist.csr -subj "/CN=Hardware Centers CI"
+          node "$GITHUB_WORKSPACE/scripts/ios/asc.mjs" create-certificate dist.csr dist.cer
+          openssl x509 -inform DER -in dist.cer -out dist.pem
+          # SHA1/3DES encryption so the macOS keychain on the build runner can import it.
+          openssl pkcs12 -export -inkey dist.key -in dist.pem -out dist.p12 \
+            -passout env:P12_PASSWORD -name "Apple Distribution" \
+            -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1
+          mkdir -p artifact
+          base64 -w0 dist.p12 > artifact/IOS_DIST_CERT_P12.txt
+          rm -f dist.key dist.p12
+
+      - name: Register App IDs and capabilities
+        run: |
+          node scripts/ios/asc.mjs ensure-bundle-ids \
+            in.hardwarecentre.app:PUSH_NOTIFICATIONS,APP_GROUPS \
+            in.hardwarecentre.app.OneSignalNotificationServiceExtension:APP_GROUPS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: IOS_DIST_CERT_P12
+          path: ${{ runner.temp }}/artifact/IOS_DIST_CERT_P12.txt
+          retention-days: 1
+
+      - name: Next steps
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          ## Done. Next steps
+          1. Download the **IOS_DIST_CERT_P12** artifact below, unzip it, open `IOS_DIST_CERT_P12.txt` and copy the whole line into a new repository secret named **IOS_DIST_CERT_P12**. Then delete the artifact (bin icon next to it).
+          2. At developer.apple.com > Certificates, Identifiers & Profiles > **Identifiers**, switch the filter (top right) to **App Groups**, click **+** and create `group.in.hardwarecentre.app.onesignal` (skip if it already exists).
+          3. Switch the filter back to **App IDs**. Open `in.hardwarecentre.app`, tick **App Groups** > **Configure**, select `group.in.hardwarecentre.app.onesignal`, **Continue** > **Save**. Do the same for `in.hardwarecentre.app.OneSignalNotificationServiceExtension`.
+          4. Run **iOS build (GitHub Mac, no Expo)**.
+          EOF
+
+      - name: Remove key files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP"/dist.*
