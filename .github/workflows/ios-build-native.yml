@@ -1,0 +1,256 @@
+name: iOS build (GitHub Mac, no Expo)
+
+# Builds the App Store .ipa on a GitHub-hosted Mac using only command-line
+# tools (expo prebuild, CocoaPods, xcodebuild). No Expo/EAS account and no
+# Xcode window are involved. Signs with the certificate from the
+# "iOS signing setup (run once)" workflow, makes fresh App Store provisioning
+# profiles through the App Store Connect API, attaches the .ipa to the run,
+# and (by default) uploads it to App Store Connect / TestFlight.
+#
+# Secrets: ASC_API_KEY_ID, ASC_API_KEY_ISSUER_ID, ASC_API_KEY_P8,
+#          IOS_DIST_CERT_P12, IOS_DIST_CERT_PASSWORD
+
+on:
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: Upload the build to App Store Connect (TestFlight)
+        type: boolean
+        default: true
+      build_number:
+        description: Build number (leave empty to use the current date and time)
+        type: string
+        required: false
+
+concurrency:
+  group: ios-build-native
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      APP_BUNDLE_ID: in.hardwarecentre.app
+      NSE_BUNDLE_ID: in.hardwarecentre.app.OneSignalNotificationServiceExtension
+      APP_GROUP: group.in.hardwarecentre.app.onesignal
+      EXPO_PUBLIC_API_URL: https://hardwarecenters.com/api/v1
+      EXPO_NO_TELEMETRY: 1
+      EXPO_NO_GIT_STATUS: 1
+      CI: 1
+      ASC_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_API_KEY_ISSUER_ID }}
+      ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
+      IOS_DIST_CERT_P12: ${{ secrets.IOS_DIST_CERT_P12 }}
+      P12_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Check secrets
+        run: |
+          missing=""
+          for s in ASC_KEY_ID:ASC_API_KEY_ID ASC_ISSUER_ID:ASC_API_KEY_ISSUER_ID ASC_API_KEY_P8:ASC_API_KEY_P8 IOS_DIST_CERT_P12:IOS_DIST_CERT_P12 P12_PASSWORD:IOS_DIST_CERT_PASSWORD; do
+            var="${s%%:*}"
+            [ -n "${!var}" ] || missing="$missing ${s#*:}"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Add these repository secrets first (run \"iOS signing setup (run once)\" for the certificate ones):$missing"
+            exit 1
+          fi
+
+      - name: Select Xcode 26
+        run: |
+          XCODE=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | grep -viE 'beta|release_candidate' | sort -V | tail -1)
+          if [ -z "$XCODE" ]; then
+            echo "::error::No Xcode 26 found on this runner. Available:"; ls -d /Applications/Xcode*.app
+            exit 1
+          fi
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+          xcodebuild -version
+
+      - name: Install the App Store Connect API key
+        run: |
+          # altool looks for the key in this folder.
+          mkdir -p ~/.appstoreconnect/private_keys
+          KEY="$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          scripts/ios/decode-secret.sh ASC_API_KEY_P8 "$KEY"
+          echo "ASC_KEY_PATH=$KEY" >> "$GITHUB_ENV"
+
+      - name: Check the App Store Connect app exists
+        if: inputs.upload
+        run: node scripts/ios/asc.mjs check-app "$APP_BUNDLE_ID"
+
+      - name: Install the distribution certificate
+        run: |
+          scripts/ios/decode-secret.sh IOS_DIST_CERT_P12 "$RUNNER_TEMP/dist.p12"
+          if ! openssl pkcs12 -in "$RUNNER_TEMP/dist.p12" -clcerts -nokeys -passin env:P12_PASSWORD -out "$RUNNER_TEMP/dist.pem"; then
+            echo "::error::Could not open IOS_DIST_CERT_P12 with IOS_DIST_CERT_PASSWORD. Check that the password secret is the one used when the certificate was made."
+            exit 1
+          fi
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD=$(openssl rand -hex 24)
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/dist.p12" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          # Apple's intermediate certificate, so codesign can build the chain.
+          if curl -fsSL -o "$RUNNER_TEMP/AppleWWDRCAG3.cer" https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer; then
+            security import "$RUNNER_TEMP/AppleWWDRCAG3.cer" -k "$KEYCHAIN" || true
+          fi
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          security find-identity -v -p codesigning "$KEYCHAIN"
+          rm -f "$RUNNER_TEMP/dist.p12"
+          echo "KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+
+      - name: Create provisioning profiles
+        run: |
+          OUT="$RUNNER_TEMP/profiles"
+          node scripts/ios/asc.mjs profiles "$RUNNER_TEMP/dist.pem" "$OUT" \
+            "$APP_BUNDLE_ID:PUSH_NOTIFICATIONS,APP_GROUPS" "$NSE_BUNDLE_ID:APP_GROUPS"
+          # Xcode 16+ reads profiles from the first folder, older versions from the second.
+          for dir in "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles" "$HOME/Library/MobileDevice/Provisioning Profiles"; do
+            mkdir -p "$dir"
+            for id in "$APP_BUNDLE_ID" "$NSE_BUNDLE_ID"; do
+              cp "$OUT/$id.mobileprovision" "$dir/$(jq -r --arg id "$id" '.[$id].uuid' "$OUT/profiles.json").mobileprovision"
+            done
+          done
+          for id in "$APP_BUNDLE_ID" "$NSE_BUNDLE_ID"; do
+            if ! jq -e --arg id "$id" --arg g "$APP_GROUP" '.[$id].appGroups | index($g)' "$OUT/profiles.json" > /dev/null; then
+              echo "::error::The App ID $id is not linked to the App Group $APP_GROUP yet. At developer.apple.com > Identifiers, create the App Group (filter: App Groups > +), then open the App ID, tick App Groups > Configure, select $APP_GROUP and Save. Do this for both $APP_BUNDLE_ID and $NSE_BUNDLE_ID, then run this workflow again."
+              exit 1
+            fi
+          done
+          echo "TEAM_ID=$(jq -r --arg id "$APP_BUNDLE_ID" '.[$id].teamId' "$OUT/profiles.json")" >> "$GITHUB_ENV"
+          echo "APP_PROFILE=$(jq -r --arg id "$APP_BUNDLE_ID" '.[$id].name' "$OUT/profiles.json")" >> "$GITHUB_ENV"
+          echo "NSE_PROFILE=$(jq -r --arg id "$NSE_BUNDLE_ID" '.[$id].name' "$OUT/profiles.json")" >> "$GITHUB_ENV"
+
+      - run: npm ci
+
+      - name: Set the build number
+        run: |
+          # Must go up with every upload. Default: yyDDDHHMM (year, day of year, time), e.g. 263361530.
+          BUILD_NUMBER="${{ inputs.build_number }}"
+          [ -n "$BUILD_NUMBER" ] || BUILD_NUMBER=$(date -u +%y%j%H%M)
+          jq --arg bn "$BUILD_NUMBER" '.expo.ios.buildNumber = $bn' app.json > app.tmp.json && mv app.tmp.json app.json
+          echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
+          echo "APP_VERSION=$(jq -r '.expo.version' app.json)" >> "$GITHUB_ENV"
+          echo "Version $(jq -r '.expo.version' app.json), build $BUILD_NUMBER"
+
+      - name: Generate the native iOS project
+        run: |
+          npx expo prebuild --platform ios --clean --no-install
+          # The notification extension's Info.plist is not versioned by prebuild;
+          # Apple wants it to match the app.
+          for plist in ios/OneSignalNotificationServiceExtension/*Info.plist; do
+            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$plist"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$plist"
+          done
+          cd ios && pod install
+
+      - name: Configure signing
+        run: |
+          PROJECT=$(ls -d ios/*.xcodeproj | head -1)
+          echo "PROJECT=$PROJECT" >> "$GITHUB_ENV"
+          ruby scripts/ios/configure-signing.rb "$PROJECT" "$TEAM_ID" \
+            "$APP_BUNDLE_ID=$APP_PROFILE" "$NSE_BUNDLE_ID=$NSE_PROFILE"
+
+      - name: Build the archive
+        run: |
+          set -o pipefail
+          BEAUTIFY=cat; command -v xcbeautify > /dev/null && BEAUTIFY="xcbeautify --renderer github-actions"
+          NAME=$(basename "$PROJECT" .xcodeproj)
+          xcodebuild archive \
+            -workspace "ios/$NAME.xcworkspace" \
+            -scheme "$NAME" \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            OTHER_CODE_SIGN_FLAGS="--keychain $KEYCHAIN" \
+            2>&1 | tee "$RUNNER_TEMP/xcodebuild-archive.log" | $BEAUTIFY
+
+      - name: Export the .ipa
+        run: |
+          set -o pipefail
+          BEAUTIFY=cat; command -v xcbeautify > /dev/null && BEAUTIFY="xcbeautify --renderer github-actions"
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>export</string>
+            <key>teamID</key><string>$TEAM_ID</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>signingCertificate</key><string>Apple Distribution</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>$APP_BUNDLE_ID</key><string>$APP_PROFILE</string>
+              <key>$NSE_BUNDLE_ID</key><string>$NSE_PROFILE</string>
+            </dict>
+            <key>uploadSymbols</key><true/>
+          </dict>
+          </plist>
+          EOF
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export" \
+            2>&1 | tee "$RUNNER_TEMP/xcodebuild-export.log" | $BEAUTIFY
+          IPA=$(ls "$RUNNER_TEMP"/export/*.ipa | head -1)
+          mv "$IPA" "$RUNNER_TEMP/export/HardwareCenters-$APP_VERSION-$BUILD_NUMBER.ipa"
+          echo "IPA=$RUNNER_TEMP/export/HardwareCenters-$APP_VERSION-$BUILD_NUMBER.ipa" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HardwareCenters-ios-${{ env.APP_VERSION }}-${{ env.BUILD_NUMBER }}
+          path: ${{ env.IPA }}
+          retention-days: 30
+
+      - name: Upload to App Store Connect
+        if: inputs.upload
+        run: |
+          if xcrun altool --upload-app -f "$IPA" -t ios --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"; then
+            exit 0
+          fi
+          echo "::warning::altool upload failed; retrying with xcodebuild."
+          /usr/libexec/PlistBuddy -c "Set :destination upload" "$RUNNER_TEMP/ExportOptions.plist"
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/upload" \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+
+      - name: Summary
+        if: success()
+        run: |
+          {
+            echo "## iOS build $APP_VERSION ($BUILD_NUMBER)"
+            echo "- The .ipa is attached to this run as an artifact."
+            if [ "${{ inputs.upload }}" = "true" ]; then
+              echo "- Uploaded to App Store Connect. It appears under TestFlight after Apple finishes processing (usually 10–30 minutes)."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: ios-build-logs
+          path: |
+            ${{ runner.temp }}/xcodebuild-*.log
+            ~/Library/Logs/gym/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Clean up signing files
+        if: always()
+        run: |
+          [ -n "${KEYCHAIN:-}" ] && security delete-keychain "$KEYCHAIN" || true
+          rm -rf ~/.appstoreconnect "$RUNNER_TEMP/dist.pem" "$RUNNER_TEMP/dist.p12" "$RUNNER_TEMP/profiles"
