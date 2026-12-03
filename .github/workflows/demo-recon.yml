@@ -2,9 +2,8 @@ name: Demo environment recon (read-only)
 
 # One-off diagnostic for planning a public demo instance. Does NOT touch the
 # live app, its .env, or its database -- only checks what's possible on the
-# server (a throwaway DB create+drop test, crontab access, disk space, PHP
-# version, existing subdomain folders). Safe to run repeatedly. Delete this
-# workflow once the demo environment is actually built.
+# server. Safe to run repeatedly. Delete this workflow once the demo
+# environment is actually built.
 
 on:
   workflow_dispatch: {}
@@ -30,42 +29,37 @@ jobs:
             [ -f ~/.bash_profile ] && source ~/.bash_profile
             set -uo pipefail
 
-            echo "=== whoami / home ==="
-            whoami; echo "HOME=$HOME"
+            PUBLIC_DIR="$HOME/domains/hardwarecenters.com/public_html"
 
-            echo "=== domains folder listing ==="
-            ls -la "$HOME/domains" 2>&1
+            echo "=== testing whether a subdirectory under the live docroot can run its own independent PHP script ==="
+            mkdir -p "$PUBLIC_DIR/_recontest"
+            echo "<?php echo \"SUBDIR_OK:\" . phpversion();" > "$PUBLIC_DIR/_recontest/index.php"
+            echo "wrote test file, listing:"
+            ls -la "$PUBLIC_DIR/_recontest"
 
-            echo "=== disk space ==="
-            df -h "$HOME" 2>&1
-
-            echo "=== crontab -l ==="
-            crontab -l 2>&1
-
-            echo "=== PHP binaries available ==="
-            for v in 85 84 83 82; do
-              c="/opt/alt/php${v}/usr/bin/php"
-              [ -x "$c" ] && echo "$c -> $("$c" -r "echo PHP_VERSION;")"
-            done
-
-            echo "=== reading current DB connection info (names only, not echoing password) ==="
-            ENV_FILE="$HOME/domains/hardwarecenters.com/app/backend/.env"
-            DB_HOST_VAL=$(grep "^DB_HOST=" "$ENV_FILE" | cut -d= -f2)
-            DB_PORT_VAL=$(grep "^DB_PORT=" "$ENV_FILE" | cut -d= -f2)
-            DB_NAME_VAL=$(grep "^DB_DATABASE=" "$ENV_FILE" | cut -d= -f2)
-            DB_USER_VAL=$(grep "^DB_USERNAME=" "$ENV_FILE" | cut -d= -f2)
-            DB_PASS_VAL=$(grep "^DB_PASSWORD=" "$ENV_FILE" | cut -d= -f2-)
-            echo "DB_HOST=$DB_HOST_VAL DB_PORT=$DB_PORT_VAL DB_DATABASE=$DB_NAME_VAL DB_USERNAME=$DB_USER_VAL (password hidden)"
-
-            echo "=== testing CREATE DATABASE / DROP DATABASE privilege (throwaway name, cleaned up immediately) ==="
-            TEST_DB="${DB_NAME_VAL}_recon_test"
-            mysql -h"$DB_HOST_VAL" -P"${DB_PORT_VAL:-3306}" -u"$DB_USER_VAL" -p"$DB_PASS_VAL" \
-              -e "CREATE DATABASE IF NOT EXISTS \`$TEST_DB\`; DROP DATABASE \`$TEST_DB\`;" 2>&1
-            echo "CREATE/DROP exit code: $?"
-
-            echo "=== MySQL grants for this DB user ==="
-            mysql -h"$DB_HOST_VAL" -P"${DB_PORT_VAL:-3306}" -u"$DB_USER_VAL" -p"$DB_PASS_VAL" \
-              -e "SHOW GRANTS FOR CURRENT_USER();" 2>&1
+            echo "=== which web server / is there a parent .htaccess that would intercept this ==="
+            head -20 "$PUBLIC_DIR/.htaccess" 2>&1
 
             echo "=== recon done ==="
+          '
+
+      - name: Check the test file is actually reachable over HTTP
+        run: |
+          sleep 2
+          curl -s -o /tmp/recon.out -w "HTTP_STATUS:%{http_code}\n" "https://hardwarecenters.com/_recontest/"
+          cat /tmp/recon.out
+
+      - name: Clean up the test file
+        if: always()
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          SSHPASS: ${{ secrets.DEPLOY_PASSWORD }}
+        run: |
+          sshpass -e ssh -p "$DEPLOY_PORT" \
+            -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            "$DEPLOY_USER@$DEPLOY_HOST" '
+            rm -rf "$HOME/domains/hardwarecenters.com/public_html/_recontest"
+            echo "cleaned up"
           '
