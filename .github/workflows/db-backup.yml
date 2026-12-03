@@ -1,0 +1,81 @@
+name: Database backup
+
+# One-off: takes a full mysqldump of the production database before handing
+# out real admin credentials for demo/testing purposes, so it can be restored
+# afterward. Does not touch the live app or its data -- read-only dump.
+# Run manually from the Actions tab.
+
+on:
+  workflow_dispatch: {}
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install sshpass
+        run: sudo apt-get update -y && sudo apt-get install -y sshpass
+
+      - name: Dump the database on the server
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          SSHPASS: ${{ secrets.DEPLOY_PASSWORD }}
+        run: |
+          sshpass -e ssh -p "$DEPLOY_PORT" \
+            -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            "$DEPLOY_USER@$DEPLOY_HOST" '
+            [ -f ~/.bashrc ] && source ~/.bashrc
+            [ -f ~/.bash_profile ] && source ~/.bash_profile
+            set -euo pipefail
+
+            ENV_FILE="$HOME/domains/hardwarecenters.com/app/backend/.env"
+            DB_HOST_VAL=$(grep "^DB_HOST=" "$ENV_FILE" | cut -d= -f2)
+            DB_PORT_VAL=$(grep "^DB_PORT=" "$ENV_FILE" | cut -d= -f2)
+            DB_NAME_VAL=$(grep "^DB_DATABASE=" "$ENV_FILE" | cut -d= -f2)
+            DB_USER_VAL=$(grep "^DB_USERNAME=" "$ENV_FILE" | cut -d= -f2)
+            DB_PASS_VAL=$(grep "^DB_PASSWORD=" "$ENV_FILE" | cut -d= -f2-)
+
+            BACKUP_DIR="$HOME/db-backups"
+            mkdir -p "$BACKUP_DIR"
+            STAMP=$(date +%Y%m%d-%H%M%S)
+            OUT_FILE="$BACKUP_DIR/hardwarecen-${STAMP}.sql.gz"
+
+            mysqldump -h"$DB_HOST_VAL" -P"${DB_PORT_VAL:-3306}" -u"$DB_USER_VAL" -p"$DB_PASS_VAL" \
+              --single-transaction --quick --routines --triggers \
+              "$DB_NAME_VAL" | gzip > "$OUT_FILE"
+
+            echo "Backup written to: $OUT_FILE"
+            ls -lh "$OUT_FILE"
+
+            # Keep only the 5 most recent backups so these do not pile up
+            # unbounded on the server disk over time.
+            ls -1t "$BACKUP_DIR"/hardwarecen-*.sql.gz | tail -n +6 | xargs -r rm -f
+
+            echo "$OUT_FILE" > /tmp/backup_path.txt
+          ' 2>&1 | tee ssh_output.log
+
+          # Re-derive the remote path locally (the heredoc output above is
+          # all we have, since this runs on the GitHub runner, not the
+          # server) so the next step knows exactly what file to pull down.
+          REMOTE_PATH=$(grep "^Backup written to: " ssh_output.log | sed 's/^Backup written to: //')
+          echo "REMOTE_PATH=$REMOTE_PATH" >> "$GITHUB_ENV"
+
+      - name: Copy the backup down to this workflow run
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          SSHPASS: ${{ secrets.DEPLOY_PASSWORD }}
+        run: |
+          mkdir -p backup_out
+          sshpass -e scp -P "$DEPLOY_PORT" \
+            -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            "$DEPLOY_USER@$DEPLOY_HOST:$REMOTE_PATH" ./backup_out/
+
+      - name: Upload as a workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hardwarecen-db-backup
+          path: backup_out/*.sql.gz
+          retention-days: 14
